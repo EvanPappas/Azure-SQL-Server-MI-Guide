@@ -1,0 +1,390 @@
+// ═══════════════════════════════════════════════════════════════════════════════
+// KQL library for Azure SQL Managed Instance
+// Run in Log Analytics (Logs blade on the workspace, not on the instance).
+//
+// IMPORTANT: SQL MI resource logs land in the generic AzureDiagnostics table,
+// not in dedicated tables. Every query therefore filters on
+//   ResourceProvider == "MICROSOFT.SQL"  and  Category == "<log category>"
+//
+// Prerequisites:
+//   • Instance-level diagnostic settings: ResourceUsageStats,
+//     SQLSecurityAuditEvents, DevOpsOperationsAudit, AllMetrics
+//   • Database-level diagnostic settings (PER DATABASE, not inherited):
+//     Errors, QueryStoreRuntimeStatistics, QueryStoreWaitStatistics, SQLInsights
+//   → scripts/day2-operations.sh enable-db-diagnostics
+// ═══════════════════════════════════════════════════════════════════════════════
+
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 0. ORIENTATION — what am I actually collecting?
+// Run this first. If a category you expect is missing, your diagnostic settings
+// are wrong, not your query.
+// ──────────────────────────────────────────────────────────────────────────────
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where TimeGenerated > ago(24h)
+| summarize Records = count(), Latest = max(TimeGenerated) by Category, ResourceType, Resource
+| order by Records desc
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 1 — RESOURCE HEALTH
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 1.1 CPU over time, hourly, with a p95 so a single spike doesn't hide a trend.
+AzureMetrics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where MetricName == "avg_cpu_percent"
+| where TimeGenerated > ago(7d)
+| summarize AvgCPU = avg(Average), MaxCPU = max(Maximum), P95 = percentile(Average, 95)
+    by bin(TimeGenerated, 1h), Resource
+| render timechart
+
+
+// 1.2 Storage consumption as a percentage of reserved.
+// This is the alert that matters most — running out of instance storage stops writes.
+AzureMetrics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where MetricName in ("storage_space_used_mb", "reserved_storage_mb")
+| where TimeGenerated > ago(30d)
+| summarize Value = avg(Average) by bin(TimeGenerated, 1h), MetricName, Resource
+| evaluate pivot(MetricName, any(Value))
+| extend PercentUsed = round(100.0 * storage_space_used_mb / reserved_storage_mb, 1)
+| project TimeGenerated, Resource, UsedGB = round(storage_space_used_mb / 1024, 1),
+          ReservedGB = round(reserved_storage_mb / 1024, 1), PercentUsed
+| render timechart with (ycolumns = PercentUsed)
+
+
+// 1.3 Storage growth rate and days-until-full.
+// Linear extrapolation — crude, but it tells you whether to act this week or this quarter.
+AzureMetrics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where MetricName == "storage_space_used_mb"
+| where TimeGenerated > ago(30d)
+| summarize UsedMB = avg(Average) by bin(TimeGenerated, 1d), Resource
+| order by Resource asc, TimeGenerated asc
+| extend PrevMB = prev(UsedMB), PrevResource = prev(Resource)
+| where Resource == PrevResource
+| extend DailyGrowthMB = UsedMB - PrevMB
+| summarize AvgDailyGrowthMB = avg(DailyGrowthMB), CurrentUsedMB = max(UsedMB) by Resource
+| extend AvgDailyGrowthGB = round(AvgDailyGrowthMB / 1024, 2)
+| project Resource, CurrentUsedGB = round(CurrentUsedMB / 1024, 1), AvgDailyGrowthGB
+
+
+// 1.4 IOPS and throughput against your tier limits.
+// Set _MaxIops for your tier: Next-gen GP 8v = 12800; BC = 4000 * vCores.
+let _MaxIops = 12800;
+AzureMetrics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where MetricName in ("io_requests", "io_bytes_read", "io_bytes_written")
+| where TimeGenerated > ago(24h)
+| summarize Value = avg(Average) by bin(TimeGenerated, 5m), MetricName, Resource
+| evaluate pivot(MetricName, any(Value))
+| extend IopsPercentOfCap = round(100.0 * io_requests / _MaxIops, 1),
+         ThroughputMBps   = round((io_bytes_read + io_bytes_written) / 1024.0 / 1024.0, 1)
+| project TimeGenerated, Resource, IOPS = io_requests, IopsPercentOfCap, ThroughputMBps
+| render timechart
+
+
+// 1.5 Instance resource usage from the ResourceUsageStats log category.
+// Richer than the platform metrics — includes per-interval CPU and storage.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "ResourceUsageStats"
+| where TimeGenerated > ago(24h)
+| project TimeGenerated, Resource, avg_cpu_percent_d, reserved_storage_mb_d, storage_space_used_mb_d
+| order by TimeGenerated desc
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 2 — ERRORS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 2.1 Severity 17+ errors. Severity 17-19 = resource problems, 20-25 = fatal.
+// This is the single most useful monitoring query for MI.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "Errors"
+| where TimeGenerated > ago(24h)
+| where toint(error_severity_d) >= 17
+| project TimeGenerated, Resource, database_name_s,
+          Severity = toint(error_severity_d),
+          ErrorNumber = toint(error_number_d),
+          Message = Message
+| order by TimeGenerated desc
+
+
+// 2.2 Error frequency by error number — find the recurring one worth fixing.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "Errors"
+| where TimeGenerated > ago(7d)
+| summarize Occurrences = count(),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated),
+            SampleMessage = any(Message)
+    by ErrorNumber = toint(error_number_d), Severity = toint(error_severity_d), database_name_s
+| order by Occurrences desc
+| take 30
+
+
+// 2.3 Deadlocks. Error 1205.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "Errors"
+| where toint(error_number_d) == 1205
+| where TimeGenerated > ago(7d)
+| summarize Deadlocks = count() by bin(TimeGenerated, 1h), database_name_s
+| render columnchart
+
+
+// 2.4 Login failures (18456) and other connectivity errors.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "Errors"
+| where toint(error_number_d) in (18456, 4060, 40613, 40197, 40501, 10928, 10929)
+| where TimeGenerated > ago(24h)
+| summarize Count = count(), Sample = any(Message)
+    by ErrorNumber = toint(error_number_d), bin(TimeGenerated, 1h)
+| order by TimeGenerated desc
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 3 — QUERY PERFORMANCE (Query Store categories)
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 3.1 Top CPU-consuming queries.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "QueryStoreRuntimeStatistics"
+| where TimeGenerated > ago(24h)
+| extend CpuSeconds = todouble(cpu_time_d) / 1000000.0   // µs → s
+| summarize TotalCpuSec = sum(CpuSeconds * todouble(count_executions_d)),
+            Executions  = sum(todouble(count_executions_d)),
+            AvgDurationMs = avg(todouble(duration_d) / 1000.0),
+            MaxDurationMs = max(todouble(duration_d) / 1000.0)
+    by query_hash_s, database_name_s
+| order by TotalCpuSec desc
+| take 25
+
+
+// 3.2 Slowest queries by average duration (ignoring rarely-run one-offs).
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "QueryStoreRuntimeStatistics"
+| where TimeGenerated > ago(24h)
+| summarize AvgDurationMs = avg(todouble(duration_d) / 1000.0),
+            P95DurationMs = percentile(todouble(duration_d) / 1000.0, 95),
+            Executions = sum(todouble(count_executions_d)),
+            AvgLogicalReads = avg(todouble(logical_io_reads_d))
+    by query_hash_s, database_name_s
+| where Executions > 10
+| order by AvgDurationMs desc
+| take 25
+
+
+// 3.3 Query regression detection — compare today against the previous week.
+// A query whose average duration has more than doubled is usually a plan change.
+let baseline =
+    AzureDiagnostics
+    | where ResourceProvider == "MICROSOFT.SQL" and Category == "QueryStoreRuntimeStatistics"
+    | where TimeGenerated between (ago(8d) .. ago(1d))
+    | summarize BaselineMs = avg(todouble(duration_d) / 1000.0),
+                BaselineExec = sum(todouble(count_executions_d))
+        by query_hash_s, database_name_s;
+let current =
+    AzureDiagnostics
+    | where ResourceProvider == "MICROSOFT.SQL" and Category == "QueryStoreRuntimeStatistics"
+    | where TimeGenerated > ago(1d)
+    | summarize CurrentMs = avg(todouble(duration_d) / 1000.0),
+                CurrentExec = sum(todouble(count_executions_d))
+        by query_hash_s, database_name_s;
+baseline
+| join kind=inner current on query_hash_s, database_name_s
+| where BaselineExec > 50 and CurrentExec > 50
+| extend RegressionFactor = round(CurrentMs / BaselineMs, 2)
+| where RegressionFactor > 2.0
+| project database_name_s, query_hash_s,
+          BaselineMs = round(BaselineMs, 1), CurrentMs = round(CurrentMs, 1),
+          RegressionFactor, CurrentExec
+| order by RegressionFactor desc
+
+
+// 3.4 Top wait categories — what is the workload actually blocked on?
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "QueryStoreWaitStatistics"
+| where TimeGenerated > ago(24h)
+| summarize TotalWaitMs = sum(todouble(total_query_wait_time_ms_d)),
+            Queries = dcount(query_hash_s)
+    by wait_category_s, database_name_s
+| order by TotalWaitMs desc
+// Interpreting the categories:
+//   BufferIO    → reading from storage. On classic GP, check per-file IOPS caps.
+//   Lock        → blocking. Look at isolation levels and long transactions.
+//   CPU         → genuinely compute-bound, or bad plans doing too much work.
+//   Memory      → memory grants. Candidate for flexible memory or more vCores.
+//   Log         → transaction log write throughput. Instance-level cap on GP.
+//   Parallelism → CXPACKET; consider MAXDOP and the cost threshold.
+//   Network     → client isn't consuming results fast enough. Not the server's fault.
+
+
+// 3.5 Which query is causing the most waits?
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "QueryStoreWaitStatistics"
+| where TimeGenerated > ago(24h)
+| summarize TotalWaitMs = sum(todouble(total_query_wait_time_ms_d))
+    by query_hash_s, wait_category_s, database_name_s
+| order by TotalWaitMs desc
+| take 25
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 4 — SECURITY & AUDIT
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 4.1 Failed logins — EXCLUDING the platform's own connectivity probe.
+// MI runs an internal test every 10 seconds that deliberately fails a login as
+// `AzureSQLConnectivityChecker`. Filter it or your dashboard is pure noise.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "SQLSecurityAuditEvents"
+| where action_name_s in ("DATABASE_AUTHENTICATION_FAILED", "SERVER_AUTHENTICATION_FAILED", "BATCH_COMPLETED")
+| where succeeded_s == "false"
+| where server_principal_name_s !contains "AzureSQLConnectivityChecker"
+| where TimeGenerated > ago(24h)
+| summarize Attempts = count(), Databases = make_set(database_name_s, 10)
+    by server_principal_name_s, client_ip_s, bin(TimeGenerated, 1h)
+| where Attempts > 5
+| order by Attempts desc
+
+
+// 4.2 Who is connecting, from where, and how?
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "SQLSecurityAuditEvents"
+| where TimeGenerated > ago(7d)
+| where server_principal_name_s !contains "AzureSQLConnectivityChecker"
+| summarize Events = count(), LastSeen = max(TimeGenerated), Apps = make_set(application_name_s, 5)
+    by server_principal_name_s, client_ip_s
+| order by Events desc
+
+
+// 4.3 Permission and principal changes — the audit trail that matters at review time.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "SQLSecurityAuditEvents"
+| where action_name_s has_any ("ADD MEMBER", "DROP MEMBER", "GRANT", "REVOKE", "DENY",
+                               "CREATE LOGIN", "ALTER LOGIN", "DROP LOGIN",
+                               "CREATE USER", "ALTER USER", "DROP USER", "ALTER ROLE")
+| where TimeGenerated > ago(30d)
+| project TimeGenerated, server_principal_name_s, client_ip_s, action_name_s,
+          database_name_s, object_name_s, statement_s
+| order by TimeGenerated desc
+
+
+// 4.4 Schema changes (DDL) — correlate a performance cliff with a deployment.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "SQLSecurityAuditEvents"
+| where statement_s has_any ("CREATE TABLE", "ALTER TABLE", "DROP TABLE",
+                            "CREATE INDEX", "DROP INDEX",
+                            "CREATE PROCEDURE", "ALTER PROCEDURE")
+| where TimeGenerated > ago(7d)
+| project TimeGenerated, server_principal_name_s, database_name_s, statement_s
+| order by TimeGenerated desc
+
+
+// 4.5 Bulk data reads — a crude exfiltration signal.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "SQLSecurityAuditEvents"
+| where action_name_s == "SELECT"
+| where TimeGenerated > ago(24h)
+| where server_principal_name_s !contains "AzureSQLConnectivityChecker"
+| summarize Selects = count() by server_principal_name_s, client_ip_s, application_name_s, bin(TimeGenerated, 1h)
+| where Selects > 10000
+| order by Selects desc
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 5 — CONTROL PLANE / CHANGE TRACKING
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 5.1 Every management operation on the instance. Catches out-of-band changes.
+AzureActivity
+| where ResourceProvider == "Microsoft.Sql"
+| where TimeGenerated > ago(30d)
+| where ActivityStatusValue in ("Succeeded", "Failed", "Started")
+| project TimeGenerated, Caller, OperationNameValue, ActivityStatusValue, ResourceGroup, _ResourceId
+| order by TimeGenerated desc
+
+
+// 5.2 Failover events — planned or otherwise.
+AzureActivity
+| where ResourceProvider == "Microsoft.Sql"
+| where OperationNameValue has_any ("failover", "Failover")
+| where TimeGenerated > ago(90d)
+| project TimeGenerated, Caller, OperationNameValue, ActivityStatusValue, _ResourceId
+| order by TimeGenerated desc
+
+
+// 5.3 DevOps operations audit.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "DevOpsOperationsAudit"
+| where TimeGenerated > ago(30d)
+| project TimeGenerated, Resource, action_name_s, session_server_principal_name_s, statement_s
+| order by TimeGenerated desc
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 6 — INTELLIGENT INSIGHTS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 6.1 SQLInsights findings — Microsoft's own root-cause analysis of your workload.
+// Detects things like plan regressions, resource limits, excessive waits, locking.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "SQLInsights"
+| where TimeGenerated > ago(7d)
+| project TimeGenerated, Resource, database_name_s, status_s,
+          rootCauseAnalysis_s, detections_s, impactFields_s
+| order by TimeGenerated desc
+
+
+// ══════════════════════════════════════════════════════════════════════════════
+// SECTION 7 — WORKBOOK / DASHBOARD BUILDING BLOCKS
+// ══════════════════════════════════════════════════════════════════════════════
+
+// 7.1 One-line health summary per instance. Good as a workbook tile.
+let _window = 1h;
+AzureMetrics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where TimeGenerated > ago(_window)
+| where MetricName in ("avg_cpu_percent", "storage_space_used_mb", "reserved_storage_mb", "io_requests")
+| summarize Value = avg(Average) by MetricName, Resource
+| evaluate pivot(MetricName, any(Value))
+| extend StoragePercent = round(100.0 * storage_space_used_mb / reserved_storage_mb, 1)
+| project Instance = Resource,
+          CPU = round(avg_cpu_percent, 1),
+          StoragePercent,
+          IOPS = round(io_requests, 0)
+| extend Status = case(
+      CPU > 85 or StoragePercent > 90, "🔴 Critical",
+      CPU > 70 or StoragePercent > 80, "🟡 Warning",
+      "🟢 Healthy")
+
+
+// 7.2 Error volume trend for an overview chart.
+AzureDiagnostics
+| where ResourceProvider == "MICROSOFT.SQL"
+| where Category == "Errors"
+| where TimeGenerated > ago(7d)
+| summarize
+    Fatal    = countif(toint(error_severity_d) >= 20),
+    Resource_ = countif(toint(error_severity_d) between (17 .. 19)),
+    UserError = countif(toint(error_severity_d) between (11 .. 16))
+  by bin(TimeGenerated, 1h)
+| render timechart
